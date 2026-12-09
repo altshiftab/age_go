@@ -292,7 +292,9 @@ func TestX25519AgeCommand(t *testing.T) {
 
 		identityPath := filepath.Join(directory, "theirs.identity")
 		plaintextPath := filepath.Join(directory, "theirs.plaintext")
-		runCommand(t, "age-keygen", "-o", identityPath)
+		// An X25519 key: age-keygen makes a hybrid post-quantum one unless told otherwise, since
+		// age 1.4.
+		runCommand(t, "age-keygen", "-pq=false", "-o", identityPath)
 		if err := os.WriteFile(plaintextPath, plaintext, 0o600); err != nil {
 			t.Fatalf("os write file: %v", err)
 		}
