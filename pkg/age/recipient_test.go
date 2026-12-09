@@ -3,13 +3,17 @@ package age
 import (
 	"bytes"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/altshiftab/age_go/pkg/bech32"
 	altshiftErrors "github.com/altshiftab/utils_go/pkg/errors"
+	"github.com/altshiftab/utils_go/pkg/errors/types/empty_error"
+	"github.com/altshiftab/utils_go/pkg/errors/types/nil_error"
 )
 
 // roundTripCase is one round trip through the writer and the reader of one kind of recipient.
@@ -55,6 +59,76 @@ func testRoundTrips[R any, I any](
 			}
 			if !bytes.Equal(decrypted, plaintext) {
 				t.Errorf("decrypted %d bytes that differ from the %d encrypted", len(decrypted), len(plaintext))
+			}
+		})
+	}
+}
+
+// argumentCase is a call that should be refused for one argument, named by the nil_error or
+// empty_error it returns.
+type argumentCase struct {
+	name      string
+	call      func() error
+	wantField string
+}
+
+// argumentCases are the calls to one kind of recipient's writer and reader that each break one
+// argument: a missing destination, source, recipient or identity, a nil one, and an empty one.
+// encrypted is a file encrypted to identity, which the reader could otherwise decrypt.
+func argumentCases[R any, I any](
+	newWriter func(io.Writer, ...R) (io.WriteCloser, error),
+	newReader func(io.Reader, ...I) (io.Reader, error),
+	identity I,
+	emptyIdentity I,
+	recipient R,
+	emptyRecipient R,
+	encrypted []byte,
+) []*argumentCase {
+	var nilRecipient R
+	var nilIdentity I
+	writer := func(dst io.Writer, recipients ...R) func() error {
+		return func() error {
+			_, err := newWriter(dst, recipients...)
+			return err
+		}
+	}
+	reader := func(src io.Reader, identities ...I) func() error {
+		return func() error {
+			_, err := newReader(src, identities...)
+			return err
+		}
+	}
+
+	return []*argumentCase{
+		{name: "a writer with no recipients", wantField: "recipients", call: writer(&bytes.Buffer{})},
+		{name: "a writer with no destination", wantField: "dst", call: writer(nil, recipient)},
+		{name: "a writer with a nil recipient", wantField: "recipient", call: writer(&bytes.Buffer{}, nilRecipient)},
+		{name: "a writer with an empty recipient", wantField: "recipient", call: writer(&bytes.Buffer{}, emptyRecipient)},
+		{name: "a reader with no source", wantField: "src", call: reader(nil, identity)},
+		{name: "a reader with no identities", wantField: "identities", call: reader(bytes.NewReader(encrypted))},
+		{name: "a reader with a nil identity", wantField: "identity", call: reader(bytes.NewReader(encrypted), nilIdentity)},
+		{name: "a reader with an empty identity", wantField: "identity", call: reader(bytes.NewReader(encrypted), emptyIdentity)},
+	}
+}
+
+// testRejectsArguments runs calls that each break one argument check, past every other: a reader
+// is given a file it could otherwise decrypt, so that the check is what refuses it.
+func testRejectsArguments(t *testing.T, testCases []*argumentCase) {
+	t.Helper()
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := testCase.call()
+			field := ""
+			if nilErr, ok := errors.AsType[*nil_error.Error](err); ok {
+				field = "nil " + nilErr.Field
+			} else if emptyErr, ok := errors.AsType[*empty_error.Error](err); ok {
+				field = "empty " + emptyErr.Field
+			}
+			if !strings.HasSuffix(field, " "+testCase.wantField) {
+				t.Errorf("%v, want an error naming %s", err, testCase.wantField)
 			}
 		})
 	}
@@ -130,6 +204,22 @@ func ageEncrypts(t *testing.T, keygenArguments []string, prefix string, plaintex
 func TestParseRecipient(t *testing.T) {
 	t.Parallel()
 
+	// A recipient of each kind a byte short, its checksum right.
+	short := func(recipient string) string {
+		hrp, key, err := bech32.Decode(recipient)
+		if err != nil {
+			t.Fatalf("bech32 decode: %v", err)
+		}
+		if len(key) == 0 {
+			t.Fatal("bech32 decode: no data")
+		}
+		encoded, err := bech32.Encode(hrp, key[:len(key)-1])
+		if err != nil {
+			t.Fatalf("bech32 encode: %v", err)
+		}
+		return encoded
+	}
+
 	testCases := []struct {
 		name       string
 		input      string
@@ -138,6 +228,8 @@ func TestParseRecipient(t *testing.T) {
 	}{
 		{name: "a hybrid recipient", input: vectorHybridRecipient(t), wantHybrid: true},
 		{name: "an X25519 recipient", input: vectorRecipient},
+		{name: "a hybrid recipient a byte short", input: short(vectorHybridRecipient(t)), wantErr: true},
+		{name: "an X25519 recipient a byte short", input: short(vectorRecipient), wantErr: true},
 		{name: "an X25519 identity", input: vectorIdentity, wantErr: true},
 		{name: "a hybrid identity", input: vectorHybridIdentity, wantErr: true},
 		{name: "not bech32", input: "age1", wantErr: true},
@@ -153,6 +245,9 @@ func TestParseRecipient(t *testing.T) {
 				t.Fatalf("parse recipient: %v, want error %t", err, testCase.wantErr)
 			}
 			if err != nil {
+				if testCase.input != "" && !errors.Is(err, altshiftErrors.ErrParseError) {
+					t.Errorf("parse recipient: %v, want a parse error", err)
+				}
 				return
 			}
 			if _, hybrid := recipient.(*HybridRecipient); hybrid != testCase.wantHybrid {
@@ -162,6 +257,65 @@ func TestParseRecipient(t *testing.T) {
 				t.Errorf("written back as %.20s…", recipient.String())
 			}
 		})
+	}
+}
+
+// TestReadersRefuseScryptBesideAnother checks that a recipient's reader refuses a header with a
+// scrypt stanza beside its own, in either order, as a malformed header: a passphrase is meant to be
+// a file's only key.
+func TestReadersRefuseScryptBesideAnother(t *testing.T) {
+	t.Parallel()
+
+	hybrid := generateHybridIdentity(t)
+	x25519 := generateIdentity(t)
+	fileKey := randomPlaintext(t, fileKeySize)
+	stanzaOf := func(stanza *stanza, err error) *stanza {
+		if err != nil {
+			t.Fatalf("wrap: %v", err)
+		}
+		return stanza
+	}
+	scryptStanza := stanzaOf(wrapScrypt(fileKey, testPassphrase, testWorkFactor))
+	hybridStanza := stanzaOf(hybrid.Recipient().wrap(fileKey))
+	x25519Stanza := stanzaOf(x25519.Recipient().wrap(fileKey))
+	file := func(stanzas ...*stanza) []byte {
+		var encrypted bytes.Buffer
+		writer, err := newFileWriter(&encrypted, fileKey, stanzas)
+		if err != nil {
+			t.Fatalf("new file writer: %v", err)
+		}
+		if _, err := writer.Write([]byte("the backup")); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := writer.Close(); err != nil {
+			t.Fatalf("close: %v", err)
+		}
+		return encrypted.Bytes()
+	}
+
+	testCases := []struct {
+		name    string
+		decrypt func() ([]byte, error)
+	}{
+		{name: "hybrid, scrypt first", decrypt: func() ([]byte, error) { return decryptHybrid(file(scryptStanza, hybridStanza), hybrid) }},
+		{name: "hybrid, scrypt last", decrypt: func() ([]byte, error) { return decryptHybrid(file(hybridStanza, scryptStanza), hybrid) }},
+		{name: "X25519, scrypt first", decrypt: func() ([]byte, error) { return decryptX25519(file(scryptStanza, x25519Stanza), x25519) }},
+		{name: "X25519, scrypt last", decrypt: func() ([]byte, error) { return decryptX25519(file(x25519Stanza, scryptStanza), x25519) }},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := testCase.decrypt(); !errors.Is(err, ErrHeader) {
+				t.Errorf("decrypt: %v, want %v", err, ErrHeader)
+			}
+		})
+	}
+
+	// The file is otherwise sound: without the scrypt stanza, it decrypts.
+	if decrypted, err := decryptHybrid(file(hybridStanza), hybrid); err != nil || string(decrypted) != "the backup" {
+		t.Errorf("decrypt without the scrypt stanza: %q, %v", decrypted, err)
 	}
 }
 

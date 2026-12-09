@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -186,22 +187,9 @@ func TestX25519RejectsArguments(t *testing.T) {
 	t.Parallel()
 
 	identity := generateIdentity(t)
+	encrypted := encryptX25519(t, []byte("the backup"), 64, identity.Recipient())
 
-	if _, err := NewX25519Writer(&bytes.Buffer{}); err == nil {
-		t.Error("new x25519 writer with no recipients: no error")
-	}
-	if _, err := NewX25519Writer(nil, identity.Recipient()); err == nil {
-		t.Error("new x25519 writer with no destination: no error")
-	}
-	if _, err := NewX25519Writer(&bytes.Buffer{}, &X25519Recipient{}); err == nil {
-		t.Error("new x25519 writer with an empty recipient: no error")
-	}
-	if _, err := NewX25519Reader(bytes.NewReader(nil)); err == nil {
-		t.Error("new x25519 reader with no identities: no error")
-	}
-	if _, err := NewX25519Reader(bytes.NewReader(nil), &X25519Identity{}); err == nil {
-		t.Error("new x25519 reader with an empty identity: no error")
-	}
+	testRejectsArguments(t, argumentCases(NewX25519Writer, NewX25519Reader, identity, &X25519Identity{}, identity.Recipient(), &X25519Recipient{}, encrypted))
 }
 
 func runCommand(t *testing.T, name string, arguments ...string) []byte {
@@ -235,9 +223,14 @@ func TestX25519AgeCommand(t *testing.T) {
 	t.Run("age to this package", func(t *testing.T) {
 		t.Parallel()
 
-		// An X25519 key: age-keygen makes a hybrid post-quantum one unless told otherwise, since
-		// age 1.4.
-		line, recipient, encrypted := ageEncrypts(t, []string{"-pq=false"}, "AGE-SECRET-KEY-1", plaintext)
+		// An X25519 key: age-keygen makes a hybrid post-quantum one unless told otherwise since age
+		// 1.4, and before 1.3, which has no -pq, makes nothing else.
+		arguments := []string{"-pq=false"}
+		probe := filepath.Join(t.TempDir(), "probe.identity")
+		if err := exec.CommandContext(t.Context(), "age-keygen", "-pq=false", "-o", probe).Run(); err != nil {
+			arguments = nil
+		}
+		line, recipient, encrypted := ageEncrypts(t, arguments, "AGE-SECRET-KEY-1", plaintext)
 		identity, err := ParseX25519Identity(line)
 		if err != nil {
 			t.Fatalf("parse x25519 identity: %v", err)

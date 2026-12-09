@@ -207,29 +207,44 @@ func TestHybridRefuses(t *testing.T) {
 	}
 }
 
+// TestHybridLowOrderRecipient checks that a recipient whose X25519 half is a low-order point,
+// which parses, is refused as invalid when a file is encrypted to it, and nothing is written.
+func TestHybridLowOrderRecipient(t *testing.T) {
+	t.Parallel()
+
+	_, key, err := bech32.Decode(vectorHybridRecipient(t))
+	if err != nil {
+		t.Fatalf("bech32 decode: %v", err)
+	}
+	if len(key) != hybridRecipientSize {
+		t.Fatalf("bech32 decode: %d bytes", len(key))
+	}
+	clear(key[hybridRecipientSize-32:])
+	encoded, err := bech32.Encode(hybridRecipientHrp, key)
+	if err != nil {
+		t.Fatalf("bech32 encode: %v", err)
+	}
+	recipient, err := ParseHybridRecipient(encoded)
+	if err != nil {
+		t.Fatalf("parse hybrid recipient: %v", err)
+	}
+
+	var encrypted bytes.Buffer
+	if _, err := NewHybridWriter(&encrypted, recipient); !errors.Is(err, altshiftErrors.ErrValidationError) {
+		t.Errorf("new hybrid writer: %v, want a validation error", err)
+	}
+	if encrypted.Len() != 0 {
+		t.Errorf("wrote %d bytes", encrypted.Len())
+	}
+}
+
 func TestHybridRejectsArguments(t *testing.T) {
 	t.Parallel()
 
 	identity := generateHybridIdentity(t)
+	encrypted := encryptHybrid(t, []byte("the backup"), 64, identity.Recipient())
 
-	if _, err := NewHybridWriter(&bytes.Buffer{}); err == nil {
-		t.Error("new hybrid writer with no recipients: no error")
-	}
-	if _, err := NewHybridWriter(nil, identity.Recipient()); err == nil {
-		t.Error("new hybrid writer with no destination: no error")
-	}
-	if _, err := NewHybridWriter(&bytes.Buffer{}, nil); err == nil {
-		t.Error("new hybrid writer with a nil recipient: no error")
-	}
-	if _, err := NewHybridWriter(&bytes.Buffer{}, &HybridRecipient{}); err == nil {
-		t.Error("new hybrid writer with an empty recipient: no error")
-	}
-	if _, err := NewHybridReader(bytes.NewReader(nil)); err == nil {
-		t.Error("new hybrid reader with no identities: no error")
-	}
-	if _, err := NewHybridReader(bytes.NewReader(nil), &HybridIdentity{}); err == nil {
-		t.Error("new hybrid reader with an empty identity: no error")
-	}
+	testRejectsArguments(t, argumentCases(NewHybridWriter, NewHybridReader, identity, &HybridIdentity{}, identity.Recipient(), &HybridRecipient{}, encrypted))
 }
 
 // TestHybridAgeCommand checks interoperability with the reference implementation in both

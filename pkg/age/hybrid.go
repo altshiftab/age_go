@@ -45,7 +45,7 @@ type HybridRecipient struct {
 	publicKey hpke.PublicKey
 }
 
-// ParseHybridRecipient reads a hybrid recipient as age writes it, "age1pq1" and 1953 more
+// ParseHybridRecipient reads a hybrid recipient as age writes it, "age1pq1" and 1952 more
 // characters.
 func ParseHybridRecipient(s string) (*HybridRecipient, error) {
 	if s == "" {
@@ -197,9 +197,11 @@ func wrapHybrid(fileKey []byte, recipient *HybridRecipient) (*stanza, error) {
 	}
 
 	_, kdf, aead := hybridSuite()
+	// Refused for a recipient whose X25519 half is a low-order point, whose shared secret would be
+	// zero, as wrapX25519 refuses one: the key parses, since only its length can be checked there.
 	enc, sender, err := hpke.NewSender(recipient.publicKey, kdf, aead, []byte(hybridInfo))
 	if err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("hpke new sender: %w", err))
+		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("%w: hpke new sender: %w", altshiftErrors.ErrValidationError, err))
 	}
 	body, err := sender.Seal(noAdditionalData, fileKey)
 	if err != nil {
