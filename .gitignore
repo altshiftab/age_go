@@ -9,3 +9,4 @@
 !/pkg/**/
 !/pkg/**/*.go
 !/pkg/age/testdata/cctv/*
+!/pkg/age/testdata/hybrid_vector_recipient

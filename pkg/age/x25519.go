@@ -1,7 +1,6 @@
 package age
 
 import (
-	"bufio"
 	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/rand"
@@ -77,6 +76,14 @@ func (r *X25519Recipient) String() string {
 	}
 
 	return encoded
+}
+
+func (r *X25519Recipient) wrap(fileKey []byte) (*stanza, error) {
+	return wrapX25519(fileKey, r)
+}
+
+func (r *X25519Recipient) postQuantum() bool {
+	return false
 }
 
 // X25519Identity is a private key that decrypts what was encrypted to its
@@ -209,10 +216,8 @@ func wrapX25519(fileKey []byte, recipient *X25519Recipient) (*stanza, error) {
 // decrypter does not know, except scrypt, which is meant to be a file's only
 // key and is refused beside anything else.
 func unwrapX25519(stanzas []*stanza, identities []*X25519Identity) ([]byte, error) {
-	for _, s := range stanzas {
-		if s.kind == scryptKind && len(stanzas) != 1 {
-			return nil, headerError("a scrypt stanza is not alone in the header")
-		}
+	if err := checkScryptAlone(stanzas); err != nil {
+		return nil, err
 	}
 
 	for _, s := range stanzas {
@@ -273,38 +278,17 @@ func unwrapX25519(stanzas []*stanza, identities []*X25519Identity) ([]byte, erro
 // file to dst. Close completes the file; until it is called, the last chunk is
 // still in memory and the file is truncated.
 func NewX25519Writer(dst io.Writer, recipients ...*X25519Recipient) (io.WriteCloser, error) {
-	if dst == nil {
-		return nil, altshiftErrors.NewWithTrace(nil_error.New("dst"))
-	}
-	if len(recipients) == 0 {
-		return nil, altshiftErrors.NewWithTrace(empty_error.New("recipients"))
-	}
-
-	fileKey := make([]byte, fileKeySize)
-	if _, err := rand.Read(fileKey); err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("rand read (file key): %w", err))
-	}
-
-	stanzas := make([]*stanza, 0, len(recipients))
-	for _, recipient := range recipients {
-		wrapped, err := wrapX25519(fileKey, recipient)
-		if err != nil {
-			return nil, fmt.Errorf("wrap x25519: %w", err)
+	generic := make([]Recipient, len(recipients))
+	for i, recipient := range recipients {
+		if recipient == nil {
+			return nil, altshiftErrors.NewWithTrace(nil_error.New("recipient"))
 		}
-		stanzas = append(stanzas, wrapped)
+		generic[i] = recipient
 	}
 
-	headerBytes, err := marshalHeader(&header{stanzas: stanzas}, fileKey)
+	writer, err := NewWriter(dst, generic...)
 	if err != nil {
-		return nil, fmt.Errorf("marshal header: %w", err)
-	}
-	if _, err := dst.Write(headerBytes); err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("write (header): %w", err))
-	}
-
-	writer, err := newStreamWriter(dst, fileKey)
-	if err != nil {
-		return nil, fmt.Errorf("new stream writer: %w", err)
+		return nil, fmt.Errorf("new writer: %w", err)
 	}
 
 	return writer, nil
@@ -331,20 +315,11 @@ func NewX25519Reader(src io.Reader, identities ...*X25519Identity) (io.Reader, e
 		}
 	}
 
-	buffered := bufio.NewReader(src)
-	parsed, err := parseHeader(buffered)
+	reader, err := newRecipientReader(src, func(stanzas []*stanza) ([]byte, error) {
+		return unwrapX25519(stanzas, identities)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("parse header: %w", err)
-	}
-
-	fileKey, err := unwrapX25519(parsed.stanzas, identities)
-	if err != nil {
-		return nil, fmt.Errorf("unwrap x25519: %w", err)
-	}
-
-	reader, err := openPayload(buffered, parsed, fileKey)
-	if err != nil {
-		return nil, fmt.Errorf("open payload: %w", err)
+		return nil, fmt.Errorf("new recipient reader: %w", err)
 	}
 
 	return reader, nil

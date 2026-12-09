@@ -3,9 +3,7 @@ package age
 import (
 	"bytes"
 	"errors"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -149,39 +147,8 @@ func TestParseX25519Recipient(t *testing.T) {
 func TestX25519RoundTrip(t *testing.T) {
 	t.Parallel()
 
-	first := generateIdentity(t)
-	second := generateIdentity(t)
-
-	testCases := []struct {
-		name       string
-		size       int
-		writeSize  int
-		recipients []*X25519Recipient
-		identities []*X25519Identity
-	}{
-		{name: "empty", size: 0, writeSize: 1, recipients: []*X25519Recipient{first.Recipient()}, identities: []*X25519Identity{first}},
-		{name: "one chunk exactly", size: chunkSize, writeSize: 4096, recipients: []*X25519Recipient{first.Recipient()}, identities: []*X25519Identity{first}},
-		{name: "several chunks, byte by byte", size: 2*chunkSize + 3, writeSize: 1, recipients: []*X25519Recipient{first.Recipient()}, identities: []*X25519Identity{first}},
-		{name: "the second of two recipients", size: 1000, writeSize: 7, recipients: []*X25519Recipient{first.Recipient(), second.Recipient()}, identities: []*X25519Identity{second}},
-		{name: "the right one of two identities", size: 1000, writeSize: 1000, recipients: []*X25519Recipient{second.Recipient()}, identities: []*X25519Identity{first, second}},
-	}
-
-	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
-
-			plaintext := randomPlaintext(t, testCase.size)
-			encrypted := encryptX25519(t, plaintext, testCase.writeSize, testCase.recipients...)
-
-			decrypted, err := decryptX25519(encrypted, testCase.identities...)
-			if err != nil {
-				t.Fatalf("decrypt: %v", err)
-			}
-			if !bytes.Equal(decrypted, plaintext) {
-				t.Errorf("decrypted %d bytes that differ from the %d encrypted", len(decrypted), len(plaintext))
-			}
-		})
-	}
+	testCases := roundTripCases(generateIdentity(t), generateIdentity(t), (*X25519Identity).Recipient)
+	testRoundTrips(t, testCases, encryptX25519, decryptX25519)
 }
 
 func TestX25519Refuses(t *testing.T) {
@@ -254,68 +221,29 @@ func runCommand(t *testing.T, name string, arguments ...string) []byte {
 // and the other way round, with keys made by either side.
 func TestX25519AgeCommand(t *testing.T) {
 	t.Parallel()
+	requireAgeKeygen(t)
 
-	for _, name := range []string{"age", "age-keygen"} {
-		if _, err := exec.LookPath(name); err != nil {
-			t.Skipf("%s is not installed", name)
-		}
-	}
-
-	directory := t.TempDir()
 	plaintext := randomPlaintext(t, 2*chunkSize+777)
 
 	t.Run("this package to age", func(t *testing.T) {
 		t.Parallel()
 
 		identity := generateIdentity(t)
-		identityPath := filepath.Join(directory, "ours.identity")
-		encryptedPath := filepath.Join(directory, "ours.age")
-		if err := os.WriteFile(identityPath, []byte(identity.String()+"\n"), 0o600); err != nil {
-			t.Fatalf("os write file (identity): %v", err)
-		}
-		if err := os.WriteFile(encryptedPath, encryptX25519(t, plaintext, 1000, identity.Recipient()), 0o600); err != nil {
-			t.Fatalf("os write file: %v", err)
-		}
-
-		if got := strings.TrimSpace(string(runCommand(t, "age-keygen", "-y", identityPath))); got != identity.Recipient().String() {
-			t.Errorf("age-keygen -y gives %q, this package %q", got, identity.Recipient().String())
-		}
-
-		decrypted := runCommand(t, "age", "--decrypt", "--identity", identityPath, encryptedPath)
-		if !bytes.Equal(decrypted, plaintext) {
-			t.Errorf("age decrypted %d bytes that differ from the %d encrypted", len(decrypted), len(plaintext))
-		}
+		checkAgeDecrypts(t, identity.String(), identity.Recipient().String(), encryptX25519(t, plaintext, 1000, identity.Recipient()), plaintext)
 	})
 
 	t.Run("age to this package", func(t *testing.T) {
 		t.Parallel()
 
-		identityPath := filepath.Join(directory, "theirs.identity")
-		plaintextPath := filepath.Join(directory, "theirs.plaintext")
 		// An X25519 key: age-keygen makes a hybrid post-quantum one unless told otherwise, since
 		// age 1.4.
-		runCommand(t, "age-keygen", "-pq=false", "-o", identityPath)
-		if err := os.WriteFile(plaintextPath, plaintext, 0o600); err != nil {
-			t.Fatalf("os write file: %v", err)
-		}
-
-		recipient := strings.TrimSpace(string(runCommand(t, "age-keygen", "-y", identityPath)))
-		encrypted := runCommand(t, "age", "--encrypt", "--recipient", recipient, plaintextPath)
-
-		keyFile, err := os.ReadFile(identityPath) //nolint:gosec // The test's own file.
+		line, recipient, encrypted := ageEncrypts(t, []string{"-pq=false"}, "AGE-SECRET-KEY-1", plaintext)
+		identity, err := ParseX25519Identity(line)
 		if err != nil {
-			t.Fatalf("os read file: %v", err)
+			t.Fatalf("parse x25519 identity: %v", err)
 		}
-		var identity *X25519Identity
-		for line := range strings.SplitSeq(string(keyFile), "\n") {
-			if strings.HasPrefix(line, "AGE-SECRET-KEY-1") {
-				if identity, err = ParseX25519Identity(line); err != nil {
-					t.Fatalf("parse x25519 identity: %v", err)
-				}
-			}
-		}
-		if identity == nil {
-			t.Fatal("age-keygen wrote no identity")
+		if identity.Recipient().String() != recipient {
+			t.Errorf("this package derives %q, age-keygen -y %q", identity.Recipient().String(), recipient)
 		}
 
 		decrypted, err := decryptX25519(encrypted, identity)

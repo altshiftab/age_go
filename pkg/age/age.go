@@ -1,12 +1,13 @@
 // Package age encrypts and decrypts files in the age v1 format
-// (https://c2sp.org/age), to a passphrase or to X25519 recipients.
+// (https://c2sp.org/age), to a passphrase, to X25519 recipients or to hybrid
+// post-quantum ones.
 //
 // It implements the two recipient types of the specification's core, scrypt
-// and X25519, and the binary encoding; the hybrid post-quantum recipients,
-// plugins and the ASCII armor are left out. What it writes, the age command
-// decrypts, and what the age command encrypts to a passphrase or an X25519
-// recipient, this decrypts: the format is the specification's, so that the
-// files outlive this code.
+// and X25519, the hybrid ML-KEM-768 + X25519 type (mlkem768x25519), and the
+// binary encoding; the tagged recipients, plugins and the ASCII armor are left
+// out. What it writes, the age command decrypts, and what the age command
+// encrypts to a passphrase or to a recipient of these types, this decrypts: the
+// format is the specification's, so that the files outlive this code.
 package age
 
 import (
@@ -82,17 +83,9 @@ func NewScryptWriter(dst io.Writer, passphrase []byte, workFactor int) (io.Write
 		return nil, fmt.Errorf("wrap scrypt: %w", err)
 	}
 
-	headerBytes, err := marshalHeader(&header{stanzas: []*stanza{wrapped}}, fileKey)
+	writer, err := newFileWriter(dst, fileKey, []*stanza{wrapped})
 	if err != nil {
-		return nil, fmt.Errorf("marshal header: %w", err)
-	}
-	if _, err := dst.Write(headerBytes); err != nil {
-		return nil, altshiftErrors.NewWithTrace(fmt.Errorf("write (header): %w", err))
-	}
-
-	writer, err := newStreamWriter(dst, fileKey)
-	if err != nil {
-		return nil, fmt.Errorf("new stream writer: %w", err)
+		return nil, fmt.Errorf("new file writer: %w", err)
 	}
 
 	return writer, nil

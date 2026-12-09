@@ -116,33 +116,39 @@ func classOf(err error) string {
 	}
 }
 
-// x25519Identities parses the vector's X25519 identities, leaving out the
-// hybrid post-quantum ones this package does not implement.
-func x25519Identities(t *testing.T, testCase *vector) []*X25519Identity {
+// vectorIdentities parses the vector's identities: the X25519 ones and the
+// hybrid post-quantum ones.
+func vectorIdentities(t *testing.T, testCase *vector) ([]*X25519Identity, []*HybridIdentity) {
 	t.Helper()
 
-	var identities []*X25519Identity
+	var x25519Identities []*X25519Identity
+	var hybridIdentities []*HybridIdentity
 	for _, encoded := range testCase.identities {
 		if strings.HasPrefix(encoded, "AGE-SECRET-KEY-PQ-") {
+			identity, err := ParseHybridIdentity(encoded)
+			if err != nil {
+				t.Fatalf("%s: parse hybrid identity: %v", testCase.name, err)
+			}
+			hybridIdentities = append(hybridIdentities, identity)
 			continue
 		}
 		identity, err := ParseX25519Identity(encoded)
 		if err != nil {
 			t.Fatalf("%s: parse x25519 identity: %v", testCase.name, err)
 		}
-		identities = append(identities, identity)
+		x25519Identities = append(x25519Identities, identity)
 	}
 
-	return identities
+	return x25519Identities, hybridIdentities
 }
 
 // TestVectors runs the specification's test files. Those that need a
-// passphrase are decrypted through the scrypt API, and those that name an
-// X25519 identity through the X25519 one. The rest are about the header's
-// structure, its MAC and the payload rather than about a recipient, so they are
-// opened with the file key each vector names, past a recipient type this
-// package does not implement. Vectors that only a hybrid identity can open, and
-// those about the armor, are skipped.
+// passphrase are decrypted through the scrypt API, those that name an X25519
+// identity through the X25519 one, and those that name a hybrid identity through
+// the hybrid one. The rest are about the header's structure, its MAC and the
+// payload rather than about a recipient, so they are opened with the file key
+// each vector names, past a recipient type this package does not implement.
+// Those about the armor are skipped.
 func TestVectors(t *testing.T) {
 	t.Parallel()
 
@@ -157,10 +163,11 @@ func TestVectors(t *testing.T) {
 			continue
 		}
 		testCase := readVector(t, path)
-		identities := x25519Identities(t, testCase)
+		x25519Identities, hybridIdentities := vectorIdentities(t, testCase)
 
 		recipientSpecific := strings.HasPrefix(testCase.name, "x25519") || strings.HasPrefix(testCase.name, "hybrid")
-		if testCase.armored || (len(testCase.passphrases) == 0 && len(identities) == 0 && recipientSpecific) {
+		if testCase.armored || (len(testCase.passphrases) == 0 && len(x25519Identities) == 0 && len(hybridIdentities) == 0 && recipientSpecific) {
+			t.Logf("%s: skipped", testCase.name)
 			continue
 		}
 		ran++
@@ -176,8 +183,25 @@ func TestVectors(t *testing.T) {
 				}
 			}
 			reader, err = NewScryptReader(bytes.NewReader(testCase.file), []byte(testCase.passphrases[0]), MaxWorkFactor)
-		case len(identities) > 0:
-			reader, err = NewX25519Reader(bytes.NewReader(testCase.file), identities...)
+		case len(hybridIdentities) > 0 && len(x25519Identities) > 0:
+			// Both kinds, which no reader takes together: each kind's
+			// identities are tried on the header in turn, as the age command
+			// tries each identity it is given.
+			buffered := bufio.NewReader(bytes.NewReader(testCase.file))
+			var parsed *header
+			if parsed, err = parseHeader(buffered); err == nil {
+				var fileKey []byte
+				if fileKey, err = unwrapX25519(parsed.stanzas, x25519Identities); errors.Is(err, ErrNoMatch) {
+					fileKey, err = unwrapHybrid(parsed.stanzas, hybridIdentities)
+				}
+				if err == nil {
+					reader, err = openPayload(buffered, parsed, fileKey)
+				}
+			}
+		case len(hybridIdentities) > 0:
+			reader, err = NewHybridReader(bytes.NewReader(testCase.file), hybridIdentities...)
+		case len(x25519Identities) > 0:
+			reader, err = NewX25519Reader(bytes.NewReader(testCase.file), x25519Identities...)
 		default:
 			buffered := bufio.NewReader(bytes.NewReader(testCase.file))
 			var parsed *header
@@ -207,9 +231,8 @@ func TestVectors(t *testing.T) {
 		}
 	}
 
-	// Of the 147 vectors at the copied commit, 37 are armored and 17 more can
-	// be opened only with a hybrid identity.
-	if ran != 93 {
-		t.Errorf("ran %d vectors, want 93: the copy in testdata has changed", ran)
+	// Of the 147 vectors at the copied commit, 37 are armored.
+	if ran != 110 {
+		t.Errorf("ran %d vectors, want 110: the copy in testdata has changed", ran)
 	}
 }
